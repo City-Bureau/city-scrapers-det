@@ -323,7 +323,7 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
             name = re.search(r"^Location:\s*(.+)$", description, re.M)
             address = re.search(r"^Address:\s*(.+)$", description, re.M)
             return {
-                "name": name.group(1) if name else "",
+                "name": name.group(1) if name else "TBD",
                 "address": address.group(1) if address else "",
             }
         # Add missing spaces, like in "Grand Blvd.Detroit"
