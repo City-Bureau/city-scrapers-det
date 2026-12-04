@@ -127,6 +127,14 @@ def test_calendar_requests():
     assert "cal_date=2024-12-01" in calendar_requests[0].url
 
 
+def test_calendar_months_use_detroit_time():
+    # 01:00 UTC on December 1 is still November 30 in Detroit
+    with freeze_time("2026-12-01 01:00:00"):
+        months = [r.cb_kwargs["source"][-10:] for r in spider._calendar_requests()]
+    assert months[0] == "2024-11-01"
+    assert months[-1] == "2027-11-01"
+
+
 def test_detail_requests():
     # Board and committee meetings only, without all-day school events
     assert [r.url.split("occur_id=")[1][:7] for r in detail_requests] == [
@@ -153,7 +161,37 @@ def test_title():
 
 
 def test_description():
-    assert item["description"] == ""
+    # All the text, one line per line break, with links kept as their text
+    lines = item["description"].split("\n")
+    assert lines[0] == (
+        "In-Person Meeting: Mumford High School 17525 Wyoming St Detroit, MI 48221"
+    )
+    assert lines[2] == "https://www.detroitk12.org/boardmeeting"
+    assert (
+        "Join by Computer: https://bit.ly/DPSCDBoardMeetings "
+        "(please copy and paste link)"
+    ) in lines
+    assert lines[-1].endswith(
+        "please forward an email to the Board at board@detroitk12.org."
+    )
+    assert "<" not in item["description"]
+
+
+def test_description_lines():
+    # Divs and <br> tags each start a new line
+    response = HtmlResponse(
+        url=element_url,
+        body=(
+            '<div class="fsDescription"><div>In-Person Meeting: <br>King High '
+            "School Auditorium<br>3200 E. Lafayette <br>Detroit, MI 48207 <br> "
+            "</div><div>Join by Telephone: 1 (301) 715-8592</div></div>"
+        ),
+        encoding="utf-8",
+    )
+    assert spider._parse_description(response) == (
+        "In-Person Meeting:\nKing High School Auditorium\n3200 E. Lafayette\n"
+        "Detroit, MI 48207\nJoin by Telephone: 1 (301) 715-8592"
+    )
 
 
 def test_start():
@@ -162,6 +200,29 @@ def test_start():
 
 def test_end():
     assert item["end"] == datetime(2026, 11, 10, 21, 0)
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        # Detroit offsets in standard and daylight time are kept as they are
+        ("2026-11-10T17:30:00-05:00", datetime(2026, 11, 10, 17, 30)),
+        ("2026-03-18T17:00:00-04:00", datetime(2026, 3, 18, 17, 0)),
+        # UTC is converted to Detroit time
+        ("2026-11-10T22:30:00Z", datetime(2026, 11, 10, 17, 30)),
+        ("2026-03-18T21:00:00+00:00", datetime(2026, 3, 18, 17, 0)),
+    ],
+)
+def test_times_are_detroit_time(value, expected):
+    response = HtmlResponse(
+        url=element_url,
+        body=(
+            '<div class="fsEventDetails">'
+            f'<time class="fsStartTime" datetime="{value}"></time></div>'
+        ),
+        encoding="utf-8",
+    )
+    assert spider._parse_time(response, "fsStartTime") == expected
 
 
 def test_time_notes():

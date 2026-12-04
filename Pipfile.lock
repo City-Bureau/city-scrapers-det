@@ -1,7 +1,7 @@
 {
     "_meta": {
         "hash": {
-            "sha256": "67d1853d5603269dac0d5a2f298ad3746ec3b96fe86983895ea6ea589818267a"
+            "sha256": "5b7a212267d50fd04477d7077a19ed14b6fef1fc239180b8895b6c91e7822a4a"
         },
         "pipfile-spec": 6,
         "requires": {
@@ -1773,6 +1773,15 @@
             "index": "pypi",
             "markers": "python_version >= '3.8'",
             "version": "==2.11.2"
+        },
+        "scrapy-impersonate": {
+            "hashes": [
+                "sha256:095068eb65ce1e6fdd4cb2e939b49f2f35504a695a5d4ed12bd23d11dd6f7f35",
+                "sha256:ae3ed0d7bf474014b2b8a96876455fa5e669c5c1878539f9d29d8692bad8dedd"
+            ],
+            "index": "pypi",
+            "markers": "python_version >= '3.8'",
+            "version": "==1.4.1"
         },
         "scrapy-sentry-errors": {
             "hashes": [

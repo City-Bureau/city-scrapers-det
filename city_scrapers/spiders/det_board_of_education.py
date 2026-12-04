@@ -3,6 +3,7 @@ import re
 from collections import defaultdict
 from datetime import datetime
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 from city_scrapers_core.constants import BOARD, COMMITTEE, FORUM
 from city_scrapers_core.items import Meeting
@@ -11,6 +12,7 @@ from dateutil.relativedelta import relativedelta
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
 from scrapy import Request
+from w3lib.html import remove_tags, replace_entities
 
 
 class DetBoardOfEducationSpider(CityScrapersSpider):
@@ -209,7 +211,8 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
                     )
 
     def _calendar_requests(self):
-        this_month = datetime.now().replace(day=1)
+        # The current month in Detroit, not on the machine running the crawl
+        this_month = datetime.now(tz=ZoneInfo(self.timezone)).replace(day=1)
         for offset in range(-self.months_back, self.months_ahead + 1):
             cal_date = (this_month + relativedelta(months=offset)).strftime("%Y-%m-%d")
             yield Request(
@@ -252,7 +255,7 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
         description = self._parse_description(response)
         meeting = Meeting(
             title=title,
-            description="",
+            description=description,
             classification=self._parse_classification(title),
             start=start,
             end=self._parse_time(response, "fsEndTime"),
@@ -274,10 +277,16 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
         return re.sub(r"\s+", " ", text).strip()
 
     def _parse_description(self, response):
-        """Description text, one line per text node"""
-        lines = [
-            self._clean(text) for text in response.css(".fsDescription ::text").getall()
-        ]
+        """All text of the event's description, keeping its line breaks.
+        Links keep their text, so "Join by Computer: <a>https://...</a>" stays on
+        one line."""
+        html = response.css(".fsDescription").get() or ""
+        # Line breaks, paragraphs, divs and list items each start a new line
+        html = re.sub(
+            r"<br\s*/?>|</?(?:div|p|li|ul|ol|h\d)\b[^>]*>", "\n", html, flags=re.I
+        )
+        text = replace_entities(remove_tags(html))
+        lines = [self._clean(line) for line in text.split("\n")]
         return "\n".join(line for line in lines if line)
 
     def _parse_classification(self, title):
@@ -289,18 +298,22 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
         return BOARD
 
     def _parse_time(self, response, css_class):
-        """Naive local datetime from a time element like
-        <time datetime="2026-11-10T17:00:00-05:00">"""
+        """Naive Detroit datetime from a time element like
+        <time datetime="2026-11-10T17:00:00-05:00">. A time in another offset,
+        like UTC, is converted to Detroit time first."""
         value = response.css(f".fsEventDetails time.{css_class}::attr(datetime)").get()
         if not value:
             return None
         try:
-            return datetime.fromisoformat(value).replace(tzinfo=None)
+            parsed = datetime.fromisoformat(value)
         except ValueError:
             self.logger.warning(
                 "Unparseable %s %r at %s", css_class, value, response.url
             )
             return None
+        if parsed.tzinfo:
+            parsed = parsed.astimezone(ZoneInfo(self.timezone))
+        return parsed.replace(tzinfo=None)
 
     def _parse_location(self, response, description):
         text = self._clean(" ".join(response.css(".fsLocation ::text").getall()))
