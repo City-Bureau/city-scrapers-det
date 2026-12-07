@@ -287,7 +287,7 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
         )
         text = replace_entities(remove_tags(html))
         lines = [self._clean(line) for line in text.split("\n")]
-        return "\n".join(line for line in lines if line)
+        return "\n\n".join(line for line in lines if line)
 
     def _parse_classification(self, title):
         title = title.lower()
