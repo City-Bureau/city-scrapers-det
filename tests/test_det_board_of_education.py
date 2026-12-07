@@ -161,8 +161,8 @@ def test_title():
 
 
 def test_description():
-    # All the text, one line per line break, with links kept as their text
-    lines = item["description"].split("\n")
+    # All the text, a blank line between lines, with links kept as their text
+    lines = item["description"].split("\n\n")
     assert lines[0] == (
         "In-Person Meeting: Mumford High School 17525 Wyoming St Detroit, MI 48221"
     )
@@ -189,8 +189,8 @@ def test_description_lines():
         encoding="utf-8",
     )
     assert spider._parse_description(response) == (
-        "In-Person Meeting:\nKing High School Auditorium\n3200 E. Lafayette\n"
-        "Detroit, MI 48207\nJoin by Telephone: 1 (301) 715-8592"
+        "In-Person Meeting:\n\nKing High School Auditorium\n\n3200 E. Lafayette\n\n"
+        "Detroit, MI 48207\n\nJoin by Telephone: 1 (301) 715-8592"
     )
 
 
