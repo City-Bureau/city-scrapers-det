@@ -68,14 +68,6 @@
     "det_general_retirement_system": [
       "C20"
     ],
-    "det_historic_district": [
-      "C12",
-      "C13"
-    ],
-    "det_human_rights": [
-      "C12",
-      "C13"
-    ],
     "det_library_commission": [
       "C15"
     ],
@@ -86,14 +78,6 @@
       "C12",
       "C14",
       "C16"
-    ],
-    "det_transportation": [
-      "C12",
-      "C13"
-    ],
-    "det_zoning_appeals": [
-      "C12",
-      "C13"
     ]
   }
 }
