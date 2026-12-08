@@ -53,17 +53,8 @@
     "C19": "Ids and statuses come from the framework helpers"
   },
   "known_violations": {
-    "det_city_council": [
-      "C12",
-      "C13"
-    ],
-    "det_city_planning": [
-      "C12",
-      "C13"
-    ],
-    "det_emergency_planning": [
-      "C12",
-      "C13"
+    "det_board_of_education": [
+      "C12"
     ],
     "det_general_retirement_system": [
       "C20"
