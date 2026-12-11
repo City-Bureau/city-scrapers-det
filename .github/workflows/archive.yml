@@ -55,6 +55,10 @@ jobs:
         env:
           PIPENV_DEFAULT_PYTHON_VERSION: ${{ env.PYTHON_VERSION }}
 
+      # det_board_of_education loads BoardDocs agendas in headless Firefox
+      - name: Install Playwright Firefox
+        run: pipenv run playwright install --with-deps firefox
+
       - name: Run scrapers
         run: |
           export PYTHONPATH=$(pwd):$PYTHONPATH
