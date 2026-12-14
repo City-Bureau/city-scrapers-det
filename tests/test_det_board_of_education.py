@@ -539,6 +539,8 @@ def test_fetch_boarddocs(boarddocs_results, boarddocs_details):
 
     page.goto.assert_awaited_once()
     assert page.goto.await_args.args[0] == f"{boarddocs_url}/Public"
+    # Without waiting for the page's scripts and images
+    assert page.goto.await_args.kwargs["wait_until"] == "commit"
     lists_call, details_call = page.evaluate.await_args_list
     lists = lists_call.args[1]["calls"]
     assert [c["key"] for c in lists] == fetch_spider.boarddocs_committee_ids

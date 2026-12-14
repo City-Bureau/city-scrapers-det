@@ -204,8 +204,18 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
         the scraped months, onto the spider"""
         try:
             page = await browser.new_page()
-            await page.goto(
-                self.boarddocs_public_url, timeout=self.boarddocs_timeout_ms
+            # Only BoardDocs' origin is needed, for the fetch calls, so this
+            # doesn't wait for the page's scripts and images, which can hang on
+            # a runner and time out the whole load
+            response = await page.goto(
+                self.boarddocs_public_url,
+                timeout=self.boarddocs_timeout_ms,
+                wait_until="commit",
+            )
+            self.logger.info(
+                "Firefox opened %s: status %s",
+                self.boarddocs_public_url,
+                response.status if response else None,
             )
             self._read_boarddocs_results(
                 await self._call_boarddocs(
