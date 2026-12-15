@@ -12,6 +12,7 @@ python-dateutil = "*"
 harambe-sdk = "<0.77"
 playwright = "*"
 pytz = "*"
+scrapy-impersonate = "==1.4.1"
 
 [dev-packages]
 freezegun = "*"
