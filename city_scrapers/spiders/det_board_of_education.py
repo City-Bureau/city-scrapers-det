@@ -491,7 +491,7 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
         self.crawler.stats.inc_value(f"{self.name}/agenda_matched", spider=self)
         return [
             {
-                "title": "Agenda",
+                "title": "Meeting’s Detail",
                 "href": f"{self.boarddocs_url}/goto?open&id={scored[0][1]}",
             }
         ]
