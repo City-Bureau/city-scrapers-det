@@ -343,7 +343,8 @@ def test_parse_calendar(spider):
     source = f"{calendar_url}?cal_date=2026-11-01"
     requests = list(
         spider.parse(
-            html_response(read_file("det_board_of_education_calendar.html")), source=source
+            html_response(read_file("det_board_of_education_calendar.html")),
+            source=source,
         )
     )
     assert [query(r.url)["occur_id"] for r in requests] == [
