@@ -1,23 +1,29 @@
-import asyncio
-from datetime import datetime, time
+from datetime import datetime
 from os.path import dirname, join
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlparse
 
 import pytest
-from city_scrapers_core.constants import BOARD, COMMITTEE, FORUM, PASSED, TENTATIVE
+from city_scrapers_core.constants import (
+    BOARD,
+    CANCELLED,
+    COMMITTEE,
+    FORUM,
+    PASSED,
+    TENTATIVE,
+)
 from city_scrapers_core.items import Meeting
 from freezegun import freeze_time
-from playwright.async_api import Error as PlaywrightError
-from scrapy import signals
-from scrapy.http import HtmlResponse
+from scrapy import Request
+from scrapy.http import HtmlResponse, TextResponse
+from scrapy.spidermiddlewares.httperror import HttpError
 from scrapy.utils.test import get_crawler
+from twisted.python.failure import Failure
 
-from city_scrapers.spiders.det_board_of_education import (
-    DetBoardOfEducationSourceError,
-    DetBoardOfEducationSpider,
-)
+from city_scrapers.spiders.det_board_of_education import DetBoardOfEducationSpider
 
 calendar_url = "https://www.detroitk12.org/about-dpscd/calendar"
+element_url = "https://www.detroitk12.org/fs/elements/87542"
 boarddocs_url = "https://go.boarddocs.com/mi/detroit/Board.nsf"
 
 
@@ -26,131 +32,139 @@ def read_file(name):
         return f.read()
 
 
-def boarddocs_result(meeting_id):
-    """What fetch_boarddocs_js returns for a meeting's details: BD-GetMeeting's
-    reply, saved from BoardDocs in tests/files"""
-    return {
-        "key": meeting_id,
-        "status": 200,
-        "text": read_file(f"det_board_of_education_boarddocs_{meeting_id}.html"),
-    }
+def query(url):
+    """A URL's query string as a dict of single values"""
+    return {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
+
+
+def html_response(body):
+    return HtmlResponse(url=element_url, body=body, encoding="utf-8")
+
+
+def boarddocs_list_response(body):
+    request = Request(
+        f"{boarddocs_url}/BD-GetMeetingsList?open",
+        meta={"committee_id": "A4EP6J588C05", "next_index": 1},
+    )
+    return TextResponse(url=request.url, body=body, encoding="utf-8", request=request)
+
+
+# Parts of the saved Nov 10 details that tests change
+saved_title = "DPSCD Regular Board Meeting"
+saved_start = 'datetime="2026-11-10T17:30:00-05:00" class="fsStartTime"'
+saved_end = (
+    '<time datetime="2026-11-10T21:00:00-05:00" class="fsEndTime">'
+    '<span class="fsHour"> 9</span>:<span class="fsMinute">00</span> '
+    '<span class="fsMeridian">PM</span></time>'
+)
+saved_location = '<div class="fsLocation">17525 Wyoming St Detroit, MI 48221</div>'
+saved_description = "<div><p>In-Person Meeting:"
+
+
+def saved_detail(*replacements):
+    """The saved Nov 10 details, with each (old, new) text replaced. Fails if a
+    text isn't in the page, so a re-saved page can't quietly change a test."""
+    html = read_file("det_board_of_education_detail.html")
+    for old, new in replacements:
+        assert html.count(old) == 1, f"{old!r} isn't in the saved page once"
+        html = html.replace(old, new)
+    return html
+
+
+def new_spider():
+    """A spider attached to a test crawler, for the stats and engine it uses"""
+    return DetBoardOfEducationSpider.from_crawler(
+        get_crawler(DetBoardOfEducationSpider)
+    )
 
 
 @pytest.fixture
-def calendar_html():
-    """The November 2026 calendar grid: a Special and a Regular Board Meeting on
-    Nov 10, a retreat on Nov 13, and the Committee of the Whole on Nov 23"""
-    return read_file("det_board_of_education.html")
-
-
-@pytest.fixture
-def boarddocs_results():
-    """What fetch_boarddocs_js returns for the meetings lists: the Board of
-    Education list (Nov 13, two on Nov 10, and Oct 13), and a committee whose call
-    CloudFront blocked"""
-    return [
-        {
-            "key": "A4EP6J588C05",
-            "status": 200,
-            "text": read_file("det_board_of_education_boarddocs.json"),
-        },
-        {"key": "AV3P665B8A5C", "status": 403, "text": "<html>blocked</html>"},
-    ]
-
-
-@pytest.fixture
-def boarddocs_details():
-    """...and the details of the Nov 10 Regular Board Meeting. The others' details
-    calls failed, so they have only their title and date from the list."""
-    return [boarddocs_result("DV6JZY4F3A1B")]
-
-
-@pytest.fixture
-def spider(boarddocs_results, boarddocs_details):
-    """A spider with the BoardDocs meetings lists and details read"""
-    spider = DetBoardOfEducationSpider()
-    spider._read_boarddocs_results(boarddocs_results)
-    spider._read_boarddocs_details(boarddocs_details)
+def spider():
+    """A spider with the Board of Education's BoardDocs list read: Nov 13, two on
+    Nov 10 and Oct 13"""
+    spider = new_spider()
+    list(
+        spider._parse_meetings_list(
+            boarddocs_list_response(read_file("det_board_of_education_boarddocs.json"))
+        )
+    )
     return spider
 
 
-@pytest.fixture
-def calendar_response(calendar_html):
-    """The calendar page, or this HTML at its URL"""
-
-    def make(html=None):
-        return HtmlResponse(
-            url=calendar_url,
-            body=calendar_html if html is None else html,
-            encoding="utf-8",
-        )
-
-    return make
-
-
-@pytest.fixture
-def calendar_items(spider, calendar_response):
+def parse_detail(spider, html):
     with freeze_time("2026-12-02"):
-        return list(spider.parse(calendar_response()))
+        return list(spider.parse_detail(html_response(html), source=calendar_url))
 
 
 @pytest.fixture
-def boarddocs_items(spider, calendar_items):
-    # After the calendar, so the meetings it showed aren't repeated
-    with freeze_time("2026-12-02"):
-        return list(spider.parse_boarddocs())
-
-
-@pytest.fixture
-def regular(calendar_items):
-    return calendar_items[1]
-
-
-@pytest.fixture
-def committee(calendar_items):
-    return calendar_items[3]
-
-
-@pytest.fixture
-def october(boarddocs_items):
-    (meeting,) = boarddocs_items
+def regular(spider):
+    """Nov 10 2026, with its address in the location and the school's name only
+    in the description"""
+    (meeting,) = parse_detail(spider, read_file("det_board_of_education_detail.html"))
     return meeting
 
 
 @pytest.fixture
-def saved_meeting_details():
-    """The spider's title, description, time and place from a saved meeting"""
-
-    def details(meeting_id):
-        details_spider = DetBoardOfEducationSpider()
-        details_spider.boarddocs_names[meeting_id] = "Meetings list title"
-        details_spider._read_boarddocs_details([boarddocs_result(meeting_id)])
-        return details_spider._boarddocs_details(meeting_id)
-
-    return details
+def community(spider):
+    """Mar 18 2026, with its place only in the description, and no BoardDocs
+    agenda"""
+    (meeting,) = parse_detail(
+        spider, read_file("det_board_of_education_detail_location.html")
+    )
+    return meeting
 
 
-def load_with_browser(spider, calendar):
-    """Run the load_with_browser callback with this calendar page HTML from
-    Firefox (None if it couldn't be opened)"""
-
-    async def collect():
-        with patch.object(spider, "_run_browser", AsyncMock(return_value=calendar)):
-            return [output async for output in spider.load_with_browser(None)]
-
-    return asyncio.run(collect())
+# Arguments
 
 
-def test_start_requests():
-    # BoardDocs and the calendar are loaded in Firefox, by the load_with_browser
-    # callback
-    requests = list(DetBoardOfEducationSpider().start_requests())
-    assert len(requests) == 1
-    assert requests[0].url == "data:,"
-    assert requests[0].callback.__name__ == "load_with_browser"
+def test_cooldown_arguments():
+    # -a arguments arrive as strings
+    spider = DetBoardOfEducationSpider(
+        cooldown_seconds="120", max_cooldown_seconds="240", max_cooldowns="2"
+    )
+    assert spider.cooldown_seconds == 120.0
+    assert spider.max_cooldown_seconds == 240.0
+    assert spider.max_cooldowns == 2
 
 
 # BoardDocs meetings lists
+
+
+def test_start_requests():
+    # BoardDocs' public page first, for its cookies
+    (request,) = list(DetBoardOfEducationSpider().start_requests())
+    assert request.url == f"{boarddocs_url}/Public"
+    assert request.callback.__name__ == "_next_boarddocs_request"
+    assert request.errback.__name__ == "_boarddocs_failed"
+    assert request.meta["next_index"] == 0
+    assert request.headers["User-Agent"].startswith(b"Mozilla/5.0")
+    assert request.dont_filter
+
+
+def test_first_meetings_list_request():
+    spider = DetBoardOfEducationSpider()
+    (start,) = list(spider.start_requests())
+    response = HtmlResponse(url=start.url, body=b"", request=start)
+    (request,) = list(spider._next_boarddocs_request(response))
+    assert request.method == "POST"
+    assert request.url.startswith(f"{boarddocs_url}/BD-GetMeetingsList?open&0.")
+    assert request.body == b"current_committee_id=A4EP6J588C05"
+    assert request.headers["Referer"] == f"{boarddocs_url}/Public".encode()
+    assert request.headers["X-Requested-With"] == b"XMLHttpRequest"
+    assert request.callback.__name__ == "_parse_meetings_list"
+    assert request.meta == {"next_index": 1, "committee_id": "A4EP6J588C05"}
+
+
+def test_calendar_after_last_meetings_list():
+    spider = DetBoardOfEducationSpider()
+    with freeze_time("2026-12-02"):
+        requests = list(
+            spider._next_boarddocs_request(
+                next_index=len(spider.boarddocs_committee_ids)
+            )
+        )
+    assert all(r.callback.__name__ == "parse" for r in requests)
+    assert len(requests) == 15
 
 
 def test_boarddocs_meetings(spider):
@@ -160,311 +174,385 @@ def test_boarddocs_meetings(spider):
         ("Regular Board Meeting", "DV6JZY4F3A1B"),
         ("Special Board Meeting - Summer Levy Hearing", "DZNLDL5611B1"),
     ]
-    assert spider.boarddocs_committees["DV6JZY4F3A1B"] == "A4EP6J588C05"
-
-
-def test_boarddocs_meetings_are_logged(boarddocs_results, caplog):
-    # Only the committee that loaded is logged as loaded; the blocked one is a
-    # warning
-    caplog.set_level("INFO")
-    DetBoardOfEducationSpider()._read_boarddocs_results(boarddocs_results)
-    loaded = [r.message for r in caplog.records if r.levelname == "INFO"]
-    assert loaded == [
-        "BoardDocs meetings for committee A4EP6J588C05: 4 loaded, latest 20261113"
+    assert spider.boarddocs_meetings["20261013"] == [
+        ("Regular Board Meeting", "DV6JXD4F2E83")
     ]
 
 
-def test_empty_boarddocs_list_is_logged(caplog):
-    caplog.set_level("INFO")
-    DetBoardOfEducationSpider()._read_boarddocs_results(
-        [{"key": "ASYP7U6348D3", "status": 200, "text": "[{}]"}]
-    )
-    assert (
-        "BoardDocs meetings for committee ASYP7U6348D3: 0 loaded, latest None"
-        in caplog.text
-    )
+def test_unreadable_meetings_list(caplog):
+    # A list that isn't JSON is logged and the crawl goes on to the next one
+    spider = new_spider()
+    (request,) = list(spider._parse_meetings_list(boarddocs_list_response("<html>")))
+    assert spider.boarddocs_meetings == {}
+    assert "BoardDocs meetings for committee A4EP6J588C05 are not JSON" in caplog.text
+    assert request.meta["committee_id"] == "AV3P665B8A5C"
 
 
-def test_blocked_boarddocs_list_is_counted(boarddocs_results, caplog):
-    blocked_spider = DetBoardOfEducationSpider()
-    blocked_spider._read_boarddocs_results(boarddocs_results[1:])
-    assert blocked_spider.boarddocs_meetings == {}
-    assert blocked_spider._failed_requests == 1
-    assert "committee AV3P665B8A5C returned 403" in caplog.text
+# BoardDocs blocks and cooldowns
 
 
-def test_unreadable_boarddocs_list_is_counted(caplog):
-    error_spider = DetBoardOfEducationSpider()
-    error_spider._read_boarddocs_results(
-        [{"key": "A4EP6J588C05", "status": 200, "text": "<html>"}]
-    )
-    assert error_spider.boarddocs_meetings == {}
-    assert error_spider._failed_requests == 1
-    assert "Unreadable BoardDocs meetings" in caplog.text
+def http_error(status, next_index=1):
+    url = f"{boarddocs_url}/BD-GetMeetingsList?open"
+    request = Request(url, meta={"next_index": next_index})
+    response = TextResponse(url=url, status=status, body=b"", request=request)
+    failure = Failure(HttpError(response))
+    failure.request = request
+    return failure
 
 
-def test_meeting_in_two_committees_is_kept_once(boarddocs_results):
-    twice_spider = DetBoardOfEducationSpider()
-    twice_spider._read_boarddocs_results(
-        [
-            boarddocs_results[0],
-            {**boarddocs_results[0], "key": "DQ9NPE60E27A"},
-        ]
-    )
-    assert sum(len(m) for m in twice_spider.boarddocs_meetings.values()) == 4
-    assert twice_spider.boarddocs_committees["DV6JZY4F3A1B"] == "A4EP6J588C05"
+@pytest.fixture
+def blocked_spider():
+    """A spider whose engine and reactor calls are recorded"""
+    spider = new_spider()
+    spider.crawler.engine = MagicMock()
+    with patch("twisted.internet.reactor.callLater") as call_later:
+        call_later.return_value.active.return_value = True
+        yield spider, call_later
 
 
-def test_boarddocs_ids_in_range():
-    range_spider = DetBoardOfEducationSpider()
-    range_spider.boarddocs_meetings.update(
-        {
-            "20241130": [("Too old", "OLD")],
-            "20241201": [("First", "FIRST")],
-            "20271231": [("Last", "LAST")],
-            "20280101": [("Too far", "FAR")],
-        }
-    )
+def test_403_starts_a_cooldown(blocked_spider, caplog):
+    spider, call_later = blocked_spider
+    failure = http_error(403)
+    (retry,) = list(spider._boarddocs_failed(failure))
+    assert retry.url == failure.request.url
+    assert retry is not failure.request
+    spider.crawler.engine.pause.assert_called_once()
+    call_later.assert_called_once_with(330.0, spider._end_cooldown, 330.0)
+    assert spider._blocks_in_a_row == 1
+    assert spider.crawler.stats.get_value("det_board_of_education/cooldowns") == 1
+    assert "pausing 330s (cooldown 1 of 3)" in caplog.text
+
+
+def test_403_during_a_cooldown_is_retried_without_another(blocked_spider):
+    # A request sent just before the pause
+    spider, call_later = blocked_spider
+    list(spider._boarddocs_failed(http_error(403)))
+    (retry,) = list(spider._boarddocs_failed(http_error(403)))
+    assert retry.url.startswith(f"{boarddocs_url}/BD-GetMeetingsList")
+    assert call_later.call_count == 1
+    assert spider._blocks_in_a_row == 1
+
+
+def test_cooldown_doubles_up_to_the_maximum(blocked_spider):
+    spider, call_later = blocked_spider
+    call_later.return_value.active.return_value = False
+    for _ in range(3):
+        list(spider._boarddocs_failed(http_error(403)))
+    assert [c.args[0] for c in call_later.call_args_list] == [330.0, 600.0, 600.0]
+
+
+def test_boarddocs_skipped_after_max_cooldowns(blocked_spider, caplog):
+    # BoardDocs stays blocked: the calendar is scraped without agendas
+    spider, call_later = blocked_spider
+    call_later.return_value.active.return_value = False
+    spider._blocks_in_a_row = spider.max_cooldowns
     with freeze_time("2026-12-02"):
-        assert range_spider._boarddocs_ids_in_range() == ["FIRST", "LAST"]
-    # 01:00 UTC on December 1 is still November 30 in Detroit
-    with freeze_time("2026-12-01 01:00:00"):
-        assert range_spider._boarddocs_ids_in_range() == ["OLD", "FIRST"]
+        requests = list(spider._boarddocs_failed(http_error(403)))
+    assert len(requests) == 15
+    assert all(r.callback.__name__ == "parse" for r in requests)
+    spider.crawler.engine.unpause.assert_called_once()
+    assert "BoardDocs still returns 403 after 3 cooldowns" in caplog.text
 
 
-@pytest.mark.parametrize(
-    "result",
-    [
-        {"key": "DV6JZY4F3A1B", "status": 403, "text": "<html>blocked</html>"},
-        # What BoardDocs answers without the committee
-        {
-            "key": "DV6JZY4F3A1B",
-            "status": 200,
-            "text": read_file("det_board_of_education_boarddocs_no_committee.html"),
-        },
-        {"key": "DV6JZY4F3A1B", "status": 0, "text": "", "error": "skipped"},
-    ],
-)
-def test_failed_boarddocs_details_are_counted(result, caplog):
-    failed_spider = DetBoardOfEducationSpider()
-    failed_spider._read_boarddocs_details([result])
-    assert failed_spider.boarddocs_details == {}
-    assert failed_spider._failed_requests == 1
-    assert "BoardDocs meeting DV6JZY4F3A1B returned" in caplog.text
+@pytest.mark.parametrize("status", [404, 500])
+def test_other_boarddocs_failures_move_on(status, blocked_spider, caplog):
+    spider, call_later = blocked_spider
+    (request,) = list(spider._boarddocs_failed(http_error(status, next_index=3)))
+    # The committee after the failed one
+    assert request.meta == {"next_index": 4, "committee_id": "ASYP7H633D29"}
+    call_later.assert_not_called()
+    assert "BoardDocs request failed, continuing" in caplog.text
 
 
-def test_block_page_is_logged(caplog):
-    # The start of the 403 page, which says who blocked the call
-    DetBoardOfEducationSpider()._read_boarddocs_details(
-        [
-            {
-                "key": "DV6JZY4F3A1B",
-                "status": 403,
-                "text": "<html><h1>403 ERROR</h1><h2>The request could not be "
-                "satisfied.</h2> Generated by cloudfront (CloudFront)</html>",
-            }
-        ]
-    )
-    assert (
-        "BoardDocs meeting DV6JZY4F3A1B returned 403 with 112 bytes: 403 ERROR The "
-        "request could not be satisfied. Generated by cloudfront (CloudFront)"
-    ) in caplog.text
+def test_end_cooldown_unpauses(blocked_spider):
+    spider, _ = blocked_spider
+    spider._end_cooldown(330)
+    spider.crawler.engine.unpause.assert_called_once()
 
 
-@pytest.mark.parametrize(
-    "meeting_id,expected",
-    [
-        ("DV6JZY4F3A1B", time(17, 30)),  # 5:30 p.m.
-        ("DLVLFD565558", time(16, 30)),  # 4:30 pm, then the committee's chair
-        ("DL8PQY63CFC2", time(17, 30)),
-    ],
-)
-def test_boarddocs_time(meeting_id, expected, saved_meeting_details):
-    # Only the first section's time; later ones say when public comment closes
-    assert saved_meeting_details(meeting_id)["time"] == expected
+def received(spider, url, status):
+    request = Request(url, method="POST")
+    response = TextResponse(url=url, status=status, request=request)
+    spider._on_response_received(response, request, spider)
 
 
-@pytest.mark.parametrize(
-    "meeting_id,expected",
-    [
-        # A school, with "Board of Education" after its address
-        (
-            "DV6JZY4F3A1B",
-            {
-                "name": "Samuel C. Mumford High School",
-                "address": "17525 Wyoming Avenue, Detroit, Michigan 48221",
-            },
-        ),
-        # A committee meeting: its chair before the place, and the room after the
-        # street, which goes with the venue's name
-        (
-            "DLVLFD565558",
-            {
-                "name": "Fisher Building, 12th Floor Conference Room",
-                "address": "3011 W. Grand Boulevard, Detroit, MI 48202",
-            },
-        ),
-        # No "In-Person Meeting:" heading: the place is in the section after the
-        # time (Feb 10 2026)
-        (
-            "DL8PQY63CFC2",
-            {
-                "name": "Renaissance High School",
-                "address": "6565 Outer Drive West, Detroit, MI 48235",
-            },
-        ),
-    ],
-)
-def test_boarddocs_location(meeting_id, expected, saved_meeting_details):
-    assert saved_meeting_details(meeting_id)["location"] == expected
+def test_403_response_pauses_right_away(blocked_spider):
+    spider, _ = blocked_spider
+    received(spider, f"{boarddocs_url}/BD-GetMeetingsList", 403)
+    spider.crawler.engine.pause.assert_called_once()
 
 
-# Meetings from the calendar page
+def test_successful_response_ends_a_block(blocked_spider):
+    spider, _ = blocked_spider
+    spider._blocks_in_a_row = 2
+    received(spider, f"{boarddocs_url}/BD-GetMeetingsList", 200)
+    assert spider._blocks_in_a_row == 0
+    assert spider._ok_since_block == 1
 
 
-def test_calendar_meetings(calendar_items):
-    # Board and committee meetings of the month only, without school events
-    assert [(m["title"], m["start"]) for m in calendar_items] == [
-        ("Special Board Meeting - Summer Levy Hearing", datetime(2026, 11, 10, 17)),
-        ("Regular Board Meeting", datetime(2026, 11, 10, 17, 30)),
-        ("Special Board Meeting - Board Retreat", datetime(2026, 11, 13, 9)),
-        ("Committee of the Whole Meeting", datetime(2026, 11, 23, 16, 30)),
-    ]
-    assert all(isinstance(m, Meeting) for m in calendar_items)
+def test_calendar_responses_are_ignored(blocked_spider):
+    spider, _ = blocked_spider
+    spider._blocks_in_a_row = 2
+    received(spider, element_url, 403)
+    spider.crawler.engine.pause.assert_not_called()
+    assert spider._blocks_in_a_row == 2
 
 
-def test_calendar_end(regular, committee):
-    # From the event's UTC times, in Detroit time
-    assert regular["end"] == datetime(2026, 11, 10, 21, 0)
-    assert committee["end"] == datetime(2026, 11, 23, 18, 30)
+def test_cooldown_cancelled_when_spider_closes(blocked_spider):
+    spider, call_later = blocked_spider
+    list(spider._boarddocs_failed(http_error(403)))
+    spider._on_spider_closed(spider, "finished")
+    call_later.return_value.cancel.assert_called_once()
 
 
-def test_calendar_meeting_details_from_boarddocs(regular):
-    assert regular["location"] == {
-        "name": "Samuel C. Mumford High School",
-        "address": "17525 Wyoming Avenue, Detroit, Michigan 48221",
+# Calendar months
+
+
+def test_calendar_requests():
+    spider = DetBoardOfEducationSpider()
+    with freeze_time("2026-12-02"):
+        requests = list(spider._calendar_requests())
+    # A year back and two months ahead
+    dates = [query(r.url)["cal_date"] for r in requests]
+    assert dates[0] == "2025-12-01"
+    assert dates[12] == "2026-12-01"
+    assert dates[-1] == "2027-02-01"
+    assert query(requests[0].url) == {
+        "cal_date": "2025-12-01",
+        "is_draft": "false",
+        "is_load_more": "true",
+        "page_id": "648",
+        "parent_id": "87542",
     }
-    lines = regular["description"].split("\n\n")
-    assert lines[:2] == ["5:30 p.m.", "In-Person Meeting:"]
-    assert "Join by Computer: https://bit.ly/DPSCDBoardMeetings " in (
-        regular["description"]
+    assert requests[0].url.startswith(element_url + "?")
+    assert requests[0].headers["X-Requested-With"] == b"XMLHttpRequest"
+    assert requests[0].cb_kwargs == {"source": f"{calendar_url}?cal_date=2025-12-01"}
+
+
+def test_calendar_month_in_detroit_time():
+    # 01:00 UTC on December 1 is still November 30 in Detroit
+    spider = DetBoardOfEducationSpider()
+    with freeze_time("2026-12-01 01:00:00"):
+        requests = list(spider._calendar_requests())
+    assert query(requests[12].url)["cal_date"] == "2026-11-01"
+
+
+def test_parse_calendar(spider):
+    # The November 2026 grid: a Special and a Regular Board Meeting on Nov 10, a
+    # retreat on Nov 13 and the Committee of the Whole on Nov 23
+    source = f"{calendar_url}?cal_date=2026-11-01"
+    requests = list(
+        spider.parse(
+            html_response(read_file("det_board_of_education.html")), source=source
+        )
     )
+    assert [query(r.url)["occur_id"] for r in requests] == [
+        "6889366_2026-11-10T22:00:00Z_2026-11-10T22:30:00Z",
+        "5199172_2026-11-10T22:30:00Z_2026-11-11T02:00:00Z",
+        "6889786_2026-11-13T14:00:00Z_2026-11-13T20:00:00Z",
+        "6885534_2026-11-23T21:30:00Z_2026-11-23T23:30:00Z",
+    ]
+    assert query(requests[0].url)["show_event"] == "true"
+    assert all(r.callback.__name__ == "parse_detail" for r in requests)
+    assert all(r.cb_kwargs == {"source": source} for r in requests)
+
+
+def test_school_events_are_skipped(spider):
+    html = """
+    <div class="fsCalendar">
+      <a class="fsCalendarTitle" title="Winter Break" data-occur-id="1_a">x</a>
+      <a class="fsCalendarTitle" title="Policy  Committee" data-occur-id="2_b">x</a>
+      <a class="fsCalendarTitle" title="Basketball Game" data-occur-id="3_c">x</a>
+      <a class="fsCalendarTitle" title="Boardwalk Fair" data-occur-id="4_d">x</a>
+    </div>
+    """
+    requests = list(spider.parse(html_response(html)))
+    assert [query(r.url)["occur_id"] for r in requests] == ["2_b"]
+    # Without a source, the calendar page
+    assert requests[0].cb_kwargs == {"source": calendar_url}
+
+
+def test_changed_calendar_page_is_logged(spider, caplog):
+    html = "<html><title>Just a moment...</title></html>"
+    assert list(spider.parse(html_response(html))) == []
+    assert "No calendar found" in caplog.text
+    assert "Just a moment..." in caplog.text
+
+
+# Meeting details
+
+
+def test_meeting(regular):
+    assert isinstance(regular, Meeting)
+    assert regular["title"] == "DPSCD Regular Board Meeting"
+    assert regular["start"] == datetime(2026, 11, 10, 17, 30)
+    assert regular["end"] == datetime(2026, 11, 10, 21, 0)
+    assert regular["all_day"] is False
+    assert regular["time_notes"] == ""
+    assert regular["classification"] == BOARD
+    assert regular["status"] == PASSED
+    assert regular["source"] == calendar_url
+    assert regular["id"] == (
+        "det_board_of_education/202611101730/x/dpscd_regular_board_meeting"
+    )
+
+
+def test_location_name_from_description(regular):
+    # The location has only the address; the school is in the description
+    assert regular["location"] == {
+        "name": "Mumford High School",
+        "address": "17525 Wyoming St Detroit, MI 48221",
+    }
+
+
+def test_description(regular):
+    lines = regular["description"].split("\n")
+    assert lines[:3] == [
+        "In-Person Meeting: Mumford High School 17525 Wyoming St Detroit, MI 48221",
+        "How to View the Meeting Online:",
+        "https://www.detroitk12.org/boardmeeting",
+    ]
+    # Links keep their text, on the same line
+    assert (
+        "Join by Computer: https://bit.ly/DPSCDBoardMeetings "
+        "(please copy and paste link)"
+    ) in lines
+    assert "" not in lines
     assert "<" not in regular["description"]
-    assert "-" not in lines
+
+
+def test_agenda_link(regular):
     assert regular["links"] == [
         {"title": "Agenda", "href": f"{boarddocs_url}/goto?open&id=DV6JZY4F3A1B"}
     ]
-    assert regular["source"] == calendar_url
-    assert regular["time_notes"] == ""
 
 
-def test_calendar_meeting_not_on_boarddocs(committee):
-    # Posted on the calendar before BoardDocs: no place or agenda yet
-    assert committee["location"] == {"name": "TBD", "address": ""}
-    assert committee["description"] == ""
-    assert committee["links"] == []
-    assert committee["classification"] == COMMITTEE
-
-
-def test_calendar_title_without_dpscd(calendar_response):
-    # So it keeps its id once BoardDocs posts it as "Regular Board Meeting"
-    unmatched_spider = DetBoardOfEducationSpider()
-    with freeze_time("2026-12-02"):
-        meetings = list(unmatched_spider.parse(calendar_response()))
-    assert meetings[1]["title"] == "Regular Board Meeting"
-    assert meetings[0]["title"] == "Special Board Meeting"
-
-
-def test_calendar_event_spanning_days_is_kept_once(
-    spider, calendar_html, calendar_response
-):
-    day = calendar_html.split('<div class="fsCalendarDaybox fsStateHasEvents">')[2]
-    event = day[day.index("<a ") : day.index("</a>") + 4]
-    html = (
-        '<div class="fsCalendar">'
-        f'<div class="fsCalendarDaybox">{event}</div>'
-        f'<div class="fsCalendarDaybox">{event}</div></div>'
-    )
-    assert len(list(spider.parse(calendar_response(html)))) == 1
-
-
-def test_changed_calendar_page_is_counted(calendar_response, caplog):
-    changed_spider = DetBoardOfEducationSpider()
-    assert list(changed_spider.parse(calendar_response("<html></html>"))) == []
-    assert changed_spider._failed_requests == 1
-    assert "No calendar found" in caplog.text
-
-
-# Meetings from BoardDocs
-
-
-def test_boarddocs_meeting(october):
-    assert october["title"] == "Regular Board Meeting"
-    assert october["source"] == f"{boarddocs_url}/goto?open&id=DV6JXD4F2E83"
-    assert october["links"] == [
-        {"title": "Agenda", "href": f"{boarddocs_url}/goto?open&id=DV6JXD4F2E83"}
-    ]
-    assert october["end"] is None
-    assert october["classification"] == BOARD
-    assert october["status"] == PASSED
-
-
-def test_boarddocs_meeting_without_details(october):
-    # Its details call failed: still scraped from the meetings list, with its
-    # date, title and agenda, but no time or place
-    assert october["start"] == datetime(2026, 10, 13, 0, 0)
-    assert october["time_notes"] == "See the agenda for the time"
-    assert october["location"] == {"name": "TBD", "address": ""}
-    assert october["description"] == ""
-
-
-def test_all_boarddocs_meetings_without_calendar(spider):
-    # The calendar page failed: every meeting comes from BoardDocs, with its time
-    # from the description when its details loaded
-    with freeze_time("2026-12-02"):
-        meetings = list(spider.parse_boarddocs())
-    assert [(m["title"], m["start"]) for m in meetings] == [
-        ("Regular Board Meeting", datetime(2026, 10, 13, 0, 0)),
-        ("Regular Board Meeting", datetime(2026, 11, 10, 17, 30)),
-        ("Special Board Meeting - Summer Levy Hearing", datetime(2026, 11, 10, 0, 0)),
-        ("Special Board Meeting - Board Retreat", datetime(2026, 11, 13, 0, 0)),
-    ]
-    assert meetings[1]["location"] == {
-        "name": "Samuel C. Mumford High School",
-        "address": "17525 Wyoming Avenue, Detroit, Michigan 48221",
+def test_location_from_description_lines(community):
+    assert community["location"] == {
+        "name": "Golightly Career and Technical Center",
+        "address": "900 Dickerson Ave, Detroit, MI 48215",
     }
-    assert meetings[2]["classification"] == FORUM
-    assert meetings[2]["links"] == [
-        {"title": "Agenda", "href": f"{boarddocs_url}/goto?open&id=DZNLDL5611B1"}
-    ]
 
 
-def test_calendar_meeting_without_boarddocs_details(calendar_items):
-    # Times from the calendar, and the title and agenda from BoardDocs' list
-    levy = calendar_items[0]
-    assert levy["title"] == "Special Board Meeting - Summer Levy Hearing"
-    assert levy["start"] == datetime(2026, 11, 10, 17)
-    assert levy["location"] == {"name": "TBD", "address": ""}
-    assert levy["links"] == [
-        {"title": "Agenda", "href": f"{boarddocs_url}/goto?open&id=DZNLDL5611B1"}
-    ]
+def test_meeting_without_agenda(spider, community):
+    assert community["title"] == "DPSCD Board Community Meeting"
+    assert community["start"] == datetime(2026, 3, 18, 17)
+    assert community["end"] == datetime(2026, 3, 18, 19)
+    assert community["classification"] == FORUM
+    assert community["links"] == []
+    assert spider.crawler.stats.get_value("det_board_of_education/no_agenda") == 1
 
 
-def test_boarddocs_meeting_outside_scraped_months_is_skipped(spider):
-    with freeze_time("2029-01-01"):
-        assert list(spider.parse_boarddocs()) == []
+@pytest.mark.parametrize(
+    "location,expected",
+    [
+        # Venue and address, with the missing space after "Blvd."
+        (
+            "Fisher Building, 3011 W. Grand Blvd.Detroit, MI 48202",
+            {
+                "name": "Fisher Building",
+                "address": "3011 W. Grand Blvd. Detroit, MI 48202",
+            },
+        ),
+        # A known venue without its address; "12th Floor" isn't a street number
+        (
+            "Fisher Building, 12th Floor",
+            {
+                "name": "Fisher Building, 12th Floor",
+                "address": "3011 W. Grand Blvd. Detroit, MI 48202",
+            },
+        ),
+        # An unknown venue without its address
+        ("Virtual", {"name": "Virtual", "address": ""}),
+    ],
+)
+def test_location(location, expected, spider):
+    (meeting,) = parse_detail(
+        spider,
+        saved_detail((saved_location, f'<div class="fsLocation">{location}</div>')),
+    )
+    assert meeting["location"] == expected
 
 
-def test_tentative_status(spider, calendar_response):
+def test_no_location(spider):
+    (meeting,) = parse_detail(spider, saved_detail((saved_location, "")))
+    assert meeting["location"] == {"name": "TBD", "address": ""}
+
+
+def test_utc_times_in_detroit_time(spider):
+    (meeting,) = parse_detail(
+        spider,
+        saved_detail(
+            (saved_start, 'datetime="2026-11-23T21:30:00Z" class="fsStartTime"'),
+            (
+                saved_end,
+                '<time datetime="2026-11-23T23:30:00+00:00" class="fsEndTime">'
+                "</time>",
+            ),
+        ),
+    )
+    assert meeting["start"] == datetime(2026, 11, 23, 16, 30)
+    assert meeting["end"] == datetime(2026, 11, 23, 18, 30)
+
+
+def test_no_end(spider):
+    (meeting,) = parse_detail(spider, saved_detail((saved_end, "")))
+    assert meeting["end"] is None
+
+
+def test_unparseable_start_is_skipped(spider, caplog):
+    assert (
+        parse_detail(
+            spider, saved_detail((saved_start, 'datetime="Nov 10" class="fsStartTime"'))
+        )
+        == []
+    )
+    assert "Unparseable fsStartTime 'Nov 10'" in caplog.text
+    assert "No meeting title or start found" in caplog.text
+
+
+def test_no_title_is_skipped(spider, caplog):
+    assert parse_detail(spider, saved_detail((saved_title, ""))) == []
+    assert "No meeting title or start found" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "title,expected",
+    [
+        ("DPSCD Regular Board Meeting", BOARD),
+        ("Special Board Meeting Retreat", BOARD),
+        ("Committee of the Whole Meeting", COMMITTEE),
+        ("Finance Committee Meeting", COMMITTEE),
+        ("Special Board Meeting - Summer Levy Hearing", FORUM),
+        ("DPSCD Board Community Meeting", FORUM),
+    ],
+)
+def test_classification(title, expected, spider):
+    assert spider._parse_classification(title) == expected
+
+
+def test_tentative_status(spider):
     with freeze_time("2026-11-01"):
-        meeting = next(spider.parse(calendar_response()))
+        (meeting,) = spider.parse_detail(
+            html_response(read_file("det_board_of_education_detail.html"))
+        )
     assert meeting["status"] == TENTATIVE
 
 
-def test_id(regular):
-    assert regular["id"] == (
-        "det_board_of_education/202611101730/x/regular_board_meeting"
+def test_cancelled_status(spider):
+    (meeting,) = parse_detail(
+        spider,
+        saved_detail(
+            (
+                saved_description,
+                "<div><p>This meeting has been cancelled.<br>In-Person Meeting:",
+            )
+        ),
     )
+    assert meeting["status"] == CANCELLED
+
+
+# Matching BoardDocs agendas
 
 
 @pytest.mark.parametrize(
@@ -473,7 +561,8 @@ def test_id(regular):
         # Two BoardDocs meetings that day, told apart by title
         ("DPSCD Regular Board Meeting", datetime(2026, 11, 10, 17, 30), "DV6JZY4F3A1B"),
         ("DPSCD Special Board Meeting", datetime(2026, 11, 10, 17), "DZNLDL5611B1"),
-        ("Special Board Meeting Retreat", datetime(2026, 11, 13, 9), "DZFMPF5BBE7A"),
+        # Plurals match: "Retreats"
+        ("Special Board Meeting Retreats", datetime(2026, 11, 13, 9), "DZFMPF5BBE7A"),
         # Only the generic words "board" and "meeting" in common
         ("DPSCD Board Community Meeting", datetime(2026, 11, 10, 17), None),
         # No BoardDocs meeting that day
@@ -481,274 +570,30 @@ def test_id(regular):
     ],
 )
 def test_boarddocs_matching(title, start, boarddocs_id, spider):
-    assert spider._match_boarddocs(title, start) == boarddocs_id
-
-
-# Loading in Firefox
-
-
-def test_load_with_browser(
-    boarddocs_results, boarddocs_details, calendar_html, calendar_items, boarddocs_items
-):
-    # A second spider, since the spider fixture already parsed calendar_items
-    browser_spider = DetBoardOfEducationSpider()
-    browser_spider._read_boarddocs_results(boarddocs_results)
-    browser_spider._read_boarddocs_details(boarddocs_details)
-    with freeze_time("2026-12-02"):
-        output = load_with_browser(browser_spider, calendar_html)
-    assert [dict(o) for o in output] == [
-        dict(m) for m in calendar_items + boarddocs_items
-    ]
-    assert browser_spider._meetings_parsed == 5
-
-
-def test_load_with_browser_without_calendar(spider):
-    with freeze_time("2026-12-02"):
-        output = load_with_browser(spider, None)
-    assert len(output) == 4
-    assert all("boarddocs" in o["source"] for o in output)
-
-
-def test_browser_failure_is_counted(caplog):
-    failing_spider = DetBoardOfEducationSpider()
-    with patch(
-        "city_scrapers.spiders.det_board_of_education.async_playwright",
-        side_effect=PlaywrightError("Executable doesn't exist"),
-    ):
-        assert asyncio.run(failing_spider._run_browser()) is None
-    assert failing_spider._failed_requests == 1
-    assert "Couldn't start Firefox" in caplog.text
-
-
-def boarddocs_browser(*evaluate_results):
-    """A Firefox stand-in whose BoardDocs page returns these results from each
-    fetch_boarddocs_js call"""
-    page = MagicMock()
-    page.goto = AsyncMock()
-    page.evaluate = AsyncMock(side_effect=list(evaluate_results))
-    browser = MagicMock()
-    browser.new_page = AsyncMock(return_value=page)
-    return browser, page
-
-
-def test_fetch_boarddocs(boarddocs_results, boarddocs_details):
-    fetch_spider = DetBoardOfEducationSpider()
-    browser, page = boarddocs_browser(boarddocs_results, boarddocs_details)
-    with freeze_time("2026-12-02"):
-        asyncio.run(fetch_spider._fetch_boarddocs(browser))
-
-    page.goto.assert_awaited_once()
-    assert page.goto.await_args.args[0] == f"{boarddocs_url}/Public"
-    # Without waiting for the page's scripts and images
-    assert page.goto.await_args.kwargs["wait_until"] == "commit"
-    lists_call, details_call = page.evaluate.await_args_list
-    lists = lists_call.args[1]["calls"]
-    assert [c["key"] for c in lists] == fetch_spider.boarddocs_committee_ids
-    assert lists[0] == {
-        "key": "A4EP6J588C05",
-        "path": "BD-GetMeetingsList",
-        "body": "current_committee_id=A4EP6J588C05",
-    }
-    # Each meeting's details, newest first, so a block partway through leaves the
-    # oldest meetings without details. With its committee.
-    details = details_call.args[1]["calls"]
-    assert [c["key"] for c in details] == [
-        "DZFMPF5BBE7A",  # Nov 13
-        "DZNLDL5611B1",  # Nov 10
-        "DV6JZY4F3A1B",  # Nov 10
-        "DV6JXD4F2E83",  # Oct 13
-    ]
-    assert details[-1] == {
-        "key": "DV6JXD4F2E83",
-        "path": "BD-GetMeeting",
-        "body": "id=DV6JXD4F2E83&current_committee_id=A4EP6J588C05",
-    }
-    assert details_call.args[1]["delayMs"] == 2000
-    assert details_call.args[1]["maxFailures"] == 3
-    assert len(fetch_spider.boarddocs_details) == 1
-    # The blocked committee list
-    assert fetch_spider._failed_requests == 1
-
-
-def test_fetch_boarddocs_without_meetings_makes_no_details_call(boarddocs_results):
-    fetch_spider = DetBoardOfEducationSpider()
-    browser, page = boarddocs_browser(boarddocs_results[1:])
-    asyncio.run(fetch_spider._fetch_boarddocs(browser))
-    assert page.evaluate.await_count == 1
-
-
-def test_boarddocs_page_failure_is_counted(caplog):
-    failing_spider = DetBoardOfEducationSpider()
-    browser = MagicMock()
-    browser.new_page = AsyncMock(side_effect=PlaywrightError("Timeout"))
-    asyncio.run(failing_spider._fetch_boarddocs(browser))
-    assert failing_spider._failed_requests == 1
-    assert "Couldn't load BoardDocs in Firefox" in caplog.text
-
-
-@pytest.fixture
-def calendar_browser(calendar_html):
-    """A Firefox stand-in whose calendar page has these titles as Cloudflare's
-    check runs"""
-
-    def make(titles):
-        page = MagicMock()
-        page.goto = AsyncMock(return_value=MagicMock(status=403))
-        page.title = AsyncMock(side_effect=titles)
-        page.context.cookies = AsyncMock(return_value=[{"name": "__cf_bm"}])
-        page.wait_for_timeout = AsyncMock()
-        page.content = AsyncMock(return_value=calendar_html)
-        browser = MagicMock()
-        browser.new_page = AsyncMock(return_value=page)
-        return browser, page
-
-    return make
-
-
-def test_calendar_in_firefox(calendar_browser, calendar_html, caplog):
-    caplog.set_level("INFO")
-    calendar_spider = DetBoardOfEducationSpider()
-    browser, page = calendar_browser(
-        # Cloudflare's check, the page reloading, then the calendar, and its
-        # title read again for the log
-        [
-            "Just a moment...",
-            PlaywrightError("reloading"),
-            "Calendar | DPSCD",
-            "Calendar | DPSCD",
+    links = spider._boarddocs_links(title, start)
+    if boarddocs_id is None:
+        assert links == []
+    else:
+        assert links == [
+            {"title": "Agenda", "href": f"{boarddocs_url}/goto?open&id={boarddocs_id}"}
         ]
-    )
-    page.context.cookies.return_value = [{"name": "__cf_bm"}, {"name": "cf_clearance"}]
-    assert asyncio.run(calendar_spider._fetch_calendar(browser)) == calendar_html
-    assert page.goto.await_args.args[0] == calendar_url
-    assert page.wait_for_timeout.await_count == 2
-    assert (
-        f"Firefox opened {calendar_url}: first status 403, "
-        "title 'Calendar | DPSCD', cf_clearance set, cookies __cf_bm, cf_clearance"
-    ) in caplog.text
-    assert calendar_spider._failed_requests == 0
 
 
-def test_calendar_challenge_not_passed(calendar_browser, caplog):
-    calendar_spider = DetBoardOfEducationSpider()
-    browser, page = calendar_browser(None)
-    page.title = AsyncMock(return_value="Just a moment...")
-    assert asyncio.run(calendar_spider._fetch_calendar(browser)) is None
-    assert page.wait_for_timeout.await_count == calendar_spider.challenge_wait_seconds
-    page.content.assert_not_awaited()
-    assert calendar_spider._failed_requests == 1
-    assert "Cloudflare's check didn't pass in Firefox" in caplog.text
-
-
-def test_calendar_page_failure_is_counted(calendar_browser, caplog):
-    calendar_spider = DetBoardOfEducationSpider()
-    browser, page = calendar_browser(None)
-    page.goto = AsyncMock(side_effect=PlaywrightError("Timeout 30000ms exceeded"))
-    assert asyncio.run(calendar_spider._fetch_calendar(browser)) is None
-    assert calendar_spider._failed_requests == 1
-    assert "Couldn't load the calendar in Firefox" in caplog.text
-
-
-# Reporting a blocked or empty run to Sentry
-
-
-@pytest.fixture
-def sentry_crawler():
-    """A spider attached to a test crawler, with the spider_error signals it sends
-    (the ones scrapy_sentry_errors sends to Sentry) collected in a list"""
-    # The tests don't run a crawl, so the spider's asyncio reactor isn't installed
-    with patch.dict(
-        DetBoardOfEducationSpider.custom_settings, {"TWISTED_REACTOR": None}
-    ):
-        crawler = get_crawler(DetBoardOfEducationSpider)
-    crawler_spider = DetBoardOfEducationSpider.from_crawler(crawler)
-    errors = []
-
-    def collect(failure, response, spider):
-        errors.append(failure)
-
-    # weak=False: the signal keeps only a weak reference to collect otherwise
-    crawler.signals.connect(collect, signal=signals.spider_error, weak=False)
-    return crawler, crawler_spider, errors
-
-
-def close_spider(crawler, crawler_spider, reason="finished"):
-    crawler.signals.send_catch_log(
-        signal=signals.spider_closed, spider=crawler_spider, reason=reason
-    )
-
-
-def test_blocked_boarddocs_is_reported(sentry_crawler, caplog):
-    crawler, crawler_spider, errors = sentry_crawler
-    # Every committee list blocked, and the calendar page too
-    crawler_spider._read_boarddocs_results(
-        [
-            {"key": committee_id, "status": 403, "text": "<html>blocked</html>"}
-            for committee_id in crawler_spider.boarddocs_committee_ids
-        ]
-    )
-    crawler_spider._failed_requests += 1
-    close_spider(crawler, crawler_spider)
-
-    assert len(errors) == 1
-    error = errors[0].value
-    assert isinstance(error, DetBoardOfEducationSourceError)
-    assert str(error) == (
-        "det_board_of_education: 7 failed request(s); "
-        "0 meetings parsed (finish_reason=finished, meetings=0)"
-    )
-    assert any(
-        r.levelname == "ERROR" and "0 meetings parsed" in r.message
-        for r in caplog.records
-    )
-    stat = "spider_exceptions/DetBoardOfEducationSourceError"
-    assert crawler.stats.get_value(stat) == 1
-
-
-def test_some_failed_calls_are_reported(
-    sentry_crawler, boarddocs_results, boarddocs_details
-):
-    # Meetings were found, but a failed details call means one is missing its
-    # time and place
-    crawler, crawler_spider, errors = sentry_crawler
-    crawler_spider._read_boarddocs_results(boarddocs_results[:1])
-    crawler_spider._read_boarddocs_details(
-        boarddocs_details + [{"key": "DZNLDL5611B1", "status": 403, "text": "blocked"}]
-    )
-    with freeze_time("2026-12-02"):
-        list(crawler_spider.parse_boarddocs())
-    close_spider(crawler, crawler_spider)
-    assert [str(e.value) for e in errors] == [
-        "det_board_of_education: 1 failed request(s) "
-        "(finish_reason=finished, meetings=4)"
+def test_tied_boarddocs_matches_are_skipped(spider, caplog):
+    spider.boarddocs_meetings["20261208"] = [
+        ("Regular Board Meeting", "FIRST"),
+        ("Regular Board Meeting", "SECOND"),
     ]
+    links = spider._boarddocs_links(
+        "DPSCD Regular Board Meeting", datetime(2026, 12, 8, 17, 30)
+    )
+    assert links == []
+    assert "Several BoardDocs agendas match" in caplog.text
 
 
-def test_empty_run_is_reported(sentry_crawler):
-    # Nothing failed, but nothing was found either, like the 0-byte staging feed
-    crawler, crawler_spider, errors = sentry_crawler
-    close_spider(crawler, crawler_spider)
-    assert [str(e.value) for e in errors] == [
-        "det_board_of_education: 0 meetings parsed "
-        "(finish_reason=finished, meetings=0)"
-    ]
-
-
-def test_successful_run_is_not_reported(
-    sentry_crawler, boarddocs_results, boarddocs_details, calendar_response
-):
-    crawler, crawler_spider, errors = sentry_crawler
-    crawler_spider._read_boarddocs_results(boarddocs_results[:1])
-    crawler_spider._read_boarddocs_details(boarddocs_details)
-    with freeze_time("2026-12-02"):
-        list(crawler_spider.parse(calendar_response()))
-        list(crawler_spider.parse_boarddocs())
-    close_spider(crawler, crawler_spider)
-    assert errors == []
-
-
-def test_stopped_run_without_failures_is_not_reported(sentry_crawler):
-    # A run stopped on purpose (closespider, Ctrl-C) isn't a source problem
-    crawler, crawler_spider, errors = sentry_crawler
-    close_spider(crawler, crawler_spider, reason="shutdown")
-    assert errors == []
+def test_agenda_stats(spider):
+    spider._boarddocs_links("DPSCD Regular Board Meeting", datetime(2026, 11, 10))
+    spider._boarddocs_links("DPSCD Regular Board Meeting", datetime(2026, 12, 8))
+    stats = spider.crawler.stats
+    assert stats.get_value("det_board_of_education/agenda_matched") == 1
+    assert stats.get_value("det_board_of_education/no_agenda") == 1
