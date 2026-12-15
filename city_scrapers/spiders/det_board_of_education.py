@@ -486,15 +486,22 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
                 start.date(),
                 [name for name, _ in same_day] or "nothing",
             )
-            self.crawler.stats.inc_value(f"{self.name}/no_agenda", spider=self)
+            self._inc_stat("no_agenda")
             return []
-        self.crawler.stats.inc_value(f"{self.name}/agenda_matched", spider=self)
+        self._inc_stat("agenda_matched")
         return [
             {
                 "title": "Meeting’s Detail",
                 "href": f"{self.boarddocs_url}/goto?open&id={scored[0][1]}",
             }
         ]
+
+    def _inc_stat(self, name):
+        """Count in the crawl's stats. Skipped when the spider isn't attached to
+        a crawler, as when a test calls parse_detail directly."""
+        crawler = getattr(self, "crawler", None)
+        if crawler is not None:
+            crawler.stats.inc_value(f"{self.name}/{name}", spider=self)
 
     def _title_words(self, title):
         """Distinguishing words of a title, without plurals ("Academics")"""

@@ -64,7 +64,7 @@ saved_description = "<div><p>In-Person Meeting:"
 def saved_detail(*replacements):
     """The saved Nov 10 details, with each (old, new) text replaced. Fails if a
     text isn't in the page, so a re-saved page can't quietly change a test."""
-    html = read_file("det_board_of_education_detail.html")
+    html = read_file("det_board_of_education.html")
     for old, new in replacements:
         assert html.count(old) == 1, f"{old!r} isn't in the saved page once"
         html = html.replace(old, new)
@@ -100,7 +100,7 @@ def parse_detail(spider, html):
 def regular(spider):
     """Nov 10 2026, with its address in the location and the school's name only
     in the description"""
-    (meeting,) = parse_detail(spider, read_file("det_board_of_education_detail.html"))
+    (meeting,) = parse_detail(spider, read_file("det_board_of_education.html"))
     return meeting
 
 
@@ -343,7 +343,7 @@ def test_parse_calendar(spider):
     source = f"{calendar_url}?cal_date=2026-11-01"
     requests = list(
         spider.parse(
-            html_response(read_file("det_board_of_education.html")), source=source
+            html_response(read_file("det_board_of_education_calendar.html")), source=source
         )
     )
     assert [query(r.url)["occur_id"] for r in requests] == [
@@ -537,7 +537,7 @@ def test_classification(title, expected, spider):
 def test_tentative_status(spider):
     with freeze_time("2026-11-01"):
         (meeting,) = spider.parse_detail(
-            html_response(read_file("det_board_of_education_detail.html"))
+            html_response(read_file("det_board_of_education.html"))
         )
     assert meeting["status"] == TENTATIVE
 
