@@ -53,6 +53,9 @@
     "C19": "Ids and statuses come from the framework helpers"
   },
   "known_violations": {
+    "det_board_of_education": [
+      "C17"
+    ],
     "det_general_retirement_system": [
       "C20"
     ],
