@@ -423,7 +423,10 @@ def test_description(regular):
 
 def test_agenda_link(regular):
     assert regular["links"] == [
-        {"title": "Meeting’s Detail", "href": f"{boarddocs_url}/goto?open&id=DV6JZY4F3A1B"}
+        {
+            "title": "Meeting’s Detail",
+            "href": f"{boarddocs_url}/goto?open&id=DV6JZY4F3A1B",
+        }
     ]
 
 
@@ -575,7 +578,10 @@ def test_boarddocs_matching(title, start, boarddocs_id, spider):
         assert links == []
     else:
         assert links == [
-            {"title": "Meeting’s Detail", "href": f"{boarddocs_url}/goto?open&id={boarddocs_id}"}
+            {
+                "title": "Meeting’s Detail",
+                "href": f"{boarddocs_url}/goto?open&id={boarddocs_id}",
+            }
         ]
 
 
