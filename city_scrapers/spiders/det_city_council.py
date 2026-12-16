@@ -11,6 +11,8 @@ class DetCityCouncilSpider(DetCityMixin, CityScrapersSpider):
     agency = "Detroit City Council"
     agency_cal_id = "296"
 
+    skip_titles = r"(?i)(?:Coffee|Recess|District \d{1,2}|MOVIE DAY|Breast Cancer Awareness|BINGO|Shades of PINK)\b"  # noqa
+
     def parse_event_page(self, response):
         # Ignore districts, president if title not sufficient
         meeting = super().parse_event_page(response)
@@ -20,8 +22,8 @@ class DetCityCouncilSpider(DetCityMixin, CityScrapersSpider):
         # Include Budget Priorities meetings
         if "budget" in meeting["title"].lower():
             return meeting
-        if any(["District" in tag for tag in tags]) or re.match(
-            r"Coffee|Recess|District \d{1,2}", meeting["title"], flags=re.IGNORECASE
+        if any(["District" in tag for tag in tags]) or re.search(
+            self.skip_titles, meeting["title"], flags=re.IGNORECASE
         ):
             return
         return meeting

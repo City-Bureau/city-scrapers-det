@@ -6,6 +6,7 @@ from city_scrapers_core.constants import COMMITTEE, TENTATIVE
 from city_scrapers_core.utils import file_response
 from freezegun import freeze_time
 
+from city_scrapers.mixins import DetCityMixin
 from city_scrapers.spiders.det_city_council import DetCityCouncilSpider
 
 freezer = freeze_time("2019-02-22")
@@ -81,3 +82,14 @@ def test_all_day():
 
 def test_classification():
     assert item["classification"] == COMMITTEE
+
+
+def test_skip_title_phrase_anywhere(monkeypatch):
+    monkeypatch.setattr(
+        DetCityMixin,
+        "parse_event_page",
+        lambda self, response: {"title": "Special Meeting - Coffee Break"},
+    )
+    monkeypatch.setattr(DetCityCouncilSpider, "_parse_tags", lambda self, response: [])
+
+    assert DetCityCouncilSpider().parse_event_page(None) is None
