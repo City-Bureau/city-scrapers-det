@@ -47,6 +47,7 @@ env:
   AZURE_ACCOUNT_NAME: ${{ secrets.AZURE_ACCOUNT_NAME }}
   AZURE_STAGING_CONTAINER: ${{ secrets.AZURE_STAGING_CONTAINER }}
   SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+  SENTRY_ENVIRONMENT: staging
 
 jobs:
   crawl:
